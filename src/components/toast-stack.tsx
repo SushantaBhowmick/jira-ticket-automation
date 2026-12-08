@@ -10,7 +10,7 @@ export type ToastItem = {
   tone: ToastTone;
 };
 
-const FLASH_KEY = "pactap.flash";
+const FLASH_KEY = "flowdesk.flash";
 
 export function stashFlash(text: string, tone: ToastTone) {
   sessionStorage.setItem(FLASH_KEY, JSON.stringify({ text, tone }));

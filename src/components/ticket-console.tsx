@@ -3,8 +3,12 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ConfirmDialog } from "@/components/dialog";
 import { DatePicker } from "@/components/ui/date-picker";
-import type { StoredAccount } from "@/lib/browser-account";
 import type { ExecuteResponse, InspectResponse } from "@/types/api";
+
+export type ConsoleAccount = {
+  email: string;
+  displayName: string;
+};
 
 type Health = {
   configured: boolean;
@@ -30,14 +34,12 @@ const TICKET_PATTERN = /^[A-Za-z][A-Za-z0-9]+-\d+$/;
 
 export function TicketConsole({
   account,
-  authHeaders,
   onSignOut,
   onNotify,
   focusTicket = null,
   embedded = false,
 }: {
-  account: StoredAccount;
-  authHeaders: Record<string, string>;
+  account: ConsoleAccount;
   onSignOut: () => void;
   onNotify: (text: string, tone: "ok" | "bad") => void;
   focusTicket?: { key: string; nonce: number } | null;
@@ -49,6 +51,7 @@ export function TicketConsole({
   const [hours, setHours] = useState("");
   const [workDate, setWorkDate] = useState("");
   const [comment, setComment] = useState("");
+  const [issueComment, setIssueComment] = useState("");
   const [executeWorkflow, setExecuteWorkflow] = useState(true);
   const [targetStatus, setTargetStatus] = useState("");
   const [loading, setLoading] = useState<"inspect" | "preview" | "execute" | null>(null);
@@ -85,6 +88,8 @@ export function TicketConsole({
   function resetWorklogInputs() {
     setHours("");
     setWorkDate(todayIso());
+    setComment("");
+    setIssueComment("");
   }
 
   useEffect(() => {
@@ -103,9 +108,7 @@ export function TicketConsole({
     setFormError(null);
     setLoading("inspect");
     try {
-      const response = await fetch(`/api/jira/tickets/${encodeURIComponent(key.trim())}/inspect`, {
-        headers: authHeaders,
-      });
+      const response = await fetch(`/api/jira/tickets/${encodeURIComponent(key.trim())}/inspect`);
       const payload = (await response.json()) as InspectResponse | ApiError;
       if (response.ok && isInspectResponse(payload)) {
         setTicket(payload);
@@ -165,6 +168,42 @@ export function TicketConsole({
     await submit(true, logWork);
   }
 
+  async function postCommentOnly() {
+    if (!ticket || !issueComment.trim()) return;
+    setFormError(null);
+    setLoading("execute");
+    try {
+      const response = await fetch("/api/jira/tickets/normal/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ticketKey: ticket.ticketKey,
+          executeWorkflow: false,
+          dryRun: false,
+          issueComment: issueComment.trim(),
+        }),
+      });
+      const payload = (await response.json()) as ExecuteResponse | ApiError;
+      setResult({ status: response.status, payload });
+      if (isExecuteResponse(payload) && payload.issueComment?.success) {
+        setIssueComment("");
+        onNotify(`Comment posted to ${ticket.ticketKey}.`, "ok");
+        const refreshed = await fetch(`/api/jira/tickets/${encodeURIComponent(ticket.ticketKey)}/inspect`);
+        const inspected = (await refreshed.json()) as InspectResponse | ApiError;
+        if (refreshed.ok && isInspectResponse(inspected)) setTicket(inspected);
+      } else {
+        const errMsg = isExecuteResponse(payload)
+          ? payload.issueComment?.error ?? "Could not post comment."
+          : payload.error;
+        onNotify(errMsg, "bad");
+      }
+    } catch {
+      onNotify("Could not reach the server to post comment.", "bad");
+    } finally {
+      setLoading(null);
+    }
+  }
+
   async function submit(dryRun: boolean, logWork = hours.trim() !== "") {
     if (!ticket) return;
     setDialog(null);
@@ -173,11 +212,12 @@ export function TicketConsole({
     try {
       const response = await fetch("/api/jira/tickets/normal/execute", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ticketKey: ticket.ticketKey,
           ...(logWork ? { hours: Number(hours), workDate } : {}),
           ...(comment.trim() && logWork ? { worklogComment: comment.trim() } : {}),
+          ...(issueComment.trim() ? { issueComment: issueComment.trim() } : {}),
           executeWorkflow,
           dryRun,
           ...(executeWorkflow && targetStatus ? { targetStatus } : {}),
@@ -192,7 +232,10 @@ export function TicketConsole({
           onNotify(`${payload.ticketKey} updated. Current status is ${statusName}.`, "ok");
         } else if (!payload.success) {
           onNotify(
-            payload.workflowExecution.error ?? payload.worklog.error ?? "Jira did not finish the update.",
+            payload.workflowExecution.error ??
+              payload.worklog.error ??
+              payload.issueComment?.error ??
+              "Jira did not finish the update.",
             "bad",
           );
         }
@@ -202,7 +245,6 @@ export function TicketConsole({
       try {
         const refreshed = await fetch(
           `/api/jira/tickets/${encodeURIComponent(ticket.ticketKey)}/inspect`,
-          { headers: authHeaders },
         );
         const inspected = (await refreshed.json()) as InspectResponse | ApiError;
         if (refreshed.ok && isInspectResponse(inspected)) {
@@ -234,7 +276,7 @@ export function TicketConsole({
       <header className="mb-6 flex flex-col gap-3 border-b border-[#e4d9c8] pb-6 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="font-mono text-xs tracking-[0.16em] text-[#0f5f5a] uppercase">
-            Pactap · Jira Cloud
+            FlowDesk · Jira Cloud
           </p>
           <h1 className="mt-1 text-3xl font-semibold tracking-tight">Ticket workflow</h1>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-[#5c5348]">
@@ -260,7 +302,7 @@ export function TicketConsole({
                   setTicketKey(event.target.value);
                   setTicket(null);
                 }}
-                placeholder="PP3-3174"
+                placeholder="PROJ-123"
                 autoComplete="off"
                 spellCheck={false}
                 className={inputClass}
@@ -327,18 +369,58 @@ export function TicketConsole({
               <DatePicker value={workDate} onChange={setWorkDate} disabled={!ticket} />
             </label>
             <label className="block sm:col-span-2">
-              <FieldLabel>Worklog comment</FieldLabel>
+              <FieldLabel>Worklog comment (attached to time log)</FieldLabel>
               <textarea
                 value={comment}
                 onChange={(event) => setComment(event.target.value)}
                 maxLength={5000}
-                rows={3}
+                rows={2}
                 placeholder="Optional, and only used when hours are entered"
                 disabled={!ticket}
-                className={`${fieldClass} min-h-24 resize-y py-2`}
+                className={`${fieldClass} min-h-20 resize-y py-2`}
+              />
+            </label>
+            <label className="block sm:col-span-2">
+              <div className="flex items-center justify-between gap-2">
+                <FieldLabel>Issue comment (posted on Jira ticket)</FieldLabel>
+                <button
+                  type="button"
+                  disabled={!ticket || !issueComment.trim() || loading !== null}
+                  onClick={postCommentOnly}
+                  className="mb-1 rounded-full bg-[#0f5f5a] px-3 py-1 text-xs font-medium text-white hover:bg-[#0c4c48] disabled:opacity-40"
+                >
+                  Post comment now
+                </button>
+              </div>
+              <textarea
+                value={issueComment}
+                onChange={(event) => setIssueComment(event.target.value)}
+                maxLength={5000}
+                rows={2}
+                placeholder="Optional comment posted directly to the Jira issue thread"
+                disabled={!ticket}
+                className={`${fieldClass} min-h-20 resize-y py-2`}
               />
             </label>
           </div>
+
+          {ticket?.comments && ticket.comments.length > 0 ? (
+            <div className="mt-4 rounded-2xl border border-[#efe6d8] bg-white p-3.5">
+              <p className="text-xs font-semibold tracking-wide text-[#5c5348] uppercase">
+                Recent Jira comments ({ticket.comments.length})
+              </p>
+              <ul className="mt-2 max-h-40 space-y-2 overflow-y-auto text-xs">
+                {ticket.comments.slice(0, 5).map((c) => (
+                  <li key={c.id} className="rounded-xl bg-[#fffdf8] p-2.5 ring-1 ring-[#efe6d8]">
+                    <p className="font-medium text-[#0f5f5a]">
+                      {c.authorName ?? "Jira User"} · {new Date(c.created).toLocaleString()}
+                    </p>
+                    <p className="mt-1 whitespace-pre-wrap text-[#1c1915]">{c.bodyText}</p>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
 
           <div className="mt-4 grid gap-4 sm:grid-cols-[auto_minmax(0,1fr)] sm:items-end">
             <label className="flex items-center gap-2 text-sm">
@@ -372,6 +454,39 @@ export function TicketConsole({
               </select>
             </label>
           </div>
+
+          {ticket?.availableActions?.availableTransitions &&
+          ticket.availableActions.availableTransitions.length > 0 ? (
+            <div className="mt-4 rounded-2xl border border-[#cfe3df] bg-[#f3faf8] p-3.5">
+              <p className="text-xs font-semibold tracking-wide text-[#0f5f5a] uppercase">
+                Live role-permitted transitions ({ticket.availableActions.roleKey})
+              </p>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {ticket.availableActions.availableTransitions.map((tr) => (
+                  <button
+                    key={tr.id}
+                    type="button"
+                    onClick={() => {
+                      setExecuteWorkflow(true);
+                      setTargetStatus(tr.toStatus);
+                    }}
+                    className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                      targetStatus === tr.toStatus
+                        ? "bg-[#0f5f5a] text-white"
+                        : "bg-white text-[#1c1915] ring-1 ring-[#d9cdb8] hover:ring-[#0f5f5a]"
+                    }`}
+                  >
+                    → {tr.toStatus}
+                  </button>
+                ))}
+              </div>
+              {ticket.availableActions.staleWarnings.length > 0 ? (
+                <p className="mt-2 text-xs text-[#9a3412]">
+                  {ticket.availableActions.staleWarnings.join(" ")}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
 
           <p className="mt-4 text-sm leading-6 text-[#5c5348]">
             Fetch the ticket, then preview or execute. The stop-at list starts after the current
@@ -493,7 +608,7 @@ function AccountBadge({
   health,
   onSignOut,
 }: {
-  account: StoredAccount;
+  account: ConsoleAccount;
   health: Health | null;
   onSignOut: () => void;
 }) {
@@ -646,6 +761,14 @@ function ExecuteResult({ status, payload }: { status: number; payload: ExecuteRe
         </div>
         <div>
           <h3 className="text-sm font-semibold">Worklog</h3>
+          {payload.issueComment ? (
+            <div className="mb-3 rounded-xl border border-[#e4d9c8] bg-white p-2.5 text-xs">
+              <p className="font-semibold text-[#0f5f5a]">Jira issue comment</p>
+              <p className="mt-1 text-[#5c5348]">
+                {payload.issueComment.error ?? payload.issueComment.message}
+              </p>
+            </div>
+          ) : null}
           <dl className="mt-2 space-y-1 text-sm">
             {payload.worklog.hours !== undefined ? (
               <div className="flex justify-between gap-3">
