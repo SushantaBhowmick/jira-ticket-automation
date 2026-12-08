@@ -4,7 +4,11 @@ import { secondsToJiraTimeSpent } from "@/lib/duration";
 import { AppError } from "@/lib/errors";
 import type {
   AvailableTransition,
+  DiscoveredBoard,
+  DiscoveredProject,
+  DiscoveredSprint,
   ExistingWorklog,
+  IssueCommentRecord,
   IssueSnapshot,
   JiraGateway,
   NewWorklog,
@@ -15,7 +19,16 @@ export type SprintIssue = {
   summary: string;
   issueType: string;
   status: string;
+  statusCategory?: "new" | "indeterminate" | "done" | "unknown";
   assignee: string | null;
+  updated?: string | null;
+  dueDate?: string | null;
+  originalEstimate?: string | null;
+  timeSpent?: string | null;
+  timeSpentSeconds?: number;
+  remainingEstimate?: string | null;
+  activeSprintId?: string | null;
+  activeSprintName?: string | null;
 };
 
 export type ActiveSprintSnapshot = {
@@ -49,11 +62,187 @@ export class JiraClient implements JiraGateway {
   async getIssue(issueKey: string): Promise<IssueSnapshot> {
     const payload = await this.request<unknown>({
       method: "GET",
-      path: `/rest/api/3/issue/${encodeURIComponent(issueKey)}?fields=summary,status,issuetype,timetracking`,
+      path: `/rest/api/3/issue/${encodeURIComponent(issueKey)}?fields=summary,status,issuetype,timetracking,assignee,updated,duedate`,
       operation: "reading the issue",
       allowEmpty: false,
     });
     return parseIssue(payload, issueKey);
+  }
+
+  async addIssueComment(issueKey: string, comment: string): Promise<IssueCommentRecord> {
+    const payload = await this.request<unknown>({
+      method: "POST",
+      path: `/rest/api/3/issue/${encodeURIComponent(issueKey)}/comment`,
+      body: { body: textToAdf(comment) },
+      operation: "creating the issue comment",
+      allowEmpty: false,
+    });
+    return parseIssueComment(payload);
+  }
+
+  async getIssueComments(issueKey: string): Promise<IssueCommentRecord[]> {
+    const payload = await this.request<unknown>({
+      method: "GET",
+      path: `/rest/api/3/issue/${encodeURIComponent(issueKey)}/comment?maxResults=50&orderBy=-created`,
+      operation: "reading issue comments",
+      allowEmpty: false,
+    });
+    const record = asRecord(payload);
+    if (!Array.isArray(record.comments)) return [];
+    return record.comments.flatMap((c) => {
+      try {
+        return [parseIssueComment(c)];
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  async listProjects(): Promise<DiscoveredProject[]> {
+    const projects: DiscoveredProject[] = [];
+    let startAt = 0;
+    for (let page = 0; page < 5; page += 1) {
+      const payload = await this.request<unknown>({
+        method: "GET",
+        path: `/rest/api/3/project/search?maxResults=50&startAt=${startAt}`,
+        operation: "listing Jira projects",
+        allowEmpty: false,
+      });
+      const record = asRecord(payload);
+      const values = Array.isArray(record.values) ? record.values : [];
+      for (const item of values) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const p = item as Record<string, unknown>;
+        if (typeof p.key === "string" && typeof p.name === "string") {
+          projects.push({ id: String(p.id ?? p.key), key: p.key, name: p.name });
+        }
+      }
+      const isLast = record.isLast === true || values.length === 0;
+      if (isLast) break;
+      startAt += values.length;
+    }
+    return projects.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async listBoards(projectKey?: string): Promise<DiscoveredBoard[]> {
+    const params = new URLSearchParams({ maxResults: "50" });
+    if (projectKey) params.set("projectKeyOrId", projectKey);
+    const payload = await this.request<unknown>({
+      method: "GET",
+      path: `/rest/agile/1.0/board?${params.toString()}`,
+      operation: "listing Jira boards",
+      allowEmpty: false,
+    });
+    const record = asRecord(payload);
+    const values = Array.isArray(record.values) ? record.values : [];
+    return values.flatMap((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+      const b = item as Record<string, unknown>;
+      if ((typeof b.id !== "number" && typeof b.id !== "string") || typeof b.name !== "string") {
+        return [];
+      }
+      return [{ id: String(b.id), name: b.name, type: typeof b.type === "string" ? b.type : "scrum" }];
+    });
+  }
+
+  async listSprints(boardId: string): Promise<DiscoveredSprint[]> {
+    const payload = await this.request<unknown>({
+      method: "GET",
+      path: `/rest/agile/1.0/board/${encodeURIComponent(boardId)}/sprint?state=active,future&maxResults=20`,
+      operation: "listing board sprints",
+      allowEmpty: false,
+    });
+    const record = asRecord(payload);
+    const values = Array.isArray(record.values) ? record.values : [];
+    return values.flatMap((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+      const s = item as Record<string, unknown>;
+      if ((typeof s.id !== "number" && typeof s.id !== "string") || typeof s.name !== "string") {
+        return [];
+      }
+      return [
+        {
+          id: String(s.id),
+          name: s.name,
+          state: typeof s.state === "string" ? s.state : "active",
+          startDate: typeof s.startDate === "string" ? s.startDate.slice(0, 10) : null,
+          endDate: typeof s.endDate === "string" ? s.endDate.slice(0, 10) : null,
+        },
+      ];
+    });
+  }
+
+  async listStatuses(): Promise<Array<{ id: string; name: string; category: string }>> {
+    const payload = await this.request<unknown>({
+      method: "GET",
+      path: "/rest/api/3/status",
+      operation: "listing Jira statuses",
+      allowEmpty: false,
+    });
+    if (!Array.isArray(payload)) return [];
+    const seen = new Map<string, { id: string; name: string; category: string }>();
+    for (const item of payload) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const s = item as Record<string, unknown>;
+      if (typeof s.name !== "string") continue;
+      const cat =
+        s.statusCategory && typeof s.statusCategory === "object" && !Array.isArray(s.statusCategory)
+          ? String((s.statusCategory as { name?: unknown }).name ?? "Unknown")
+          : "Unknown";
+      if (!seen.has(s.name)) {
+        seen.set(s.name, { id: String(s.id ?? s.name), name: s.name, category: cat });
+      }
+    }
+    return [...seen.values()];
+  }
+
+  async searchIssues(jql: string, maxResults = 50): Promise<SprintIssue[]> {
+    const capped = Math.min(Math.max(1, maxResults), 100);
+    const payload = await this.request<unknown>({
+      method: "POST",
+      path: "/rest/api/3/search/jql",
+      body: {
+        jql,
+        maxResults: capped,
+        fields: ["summary", "status", "issuetype", "assignee", "updated", "duedate", "timetracking", "customfield_10020"],
+      },
+      operation: "searching Jira issues",
+      allowEmpty: false,
+    });
+    const record = asRecord(payload);
+    return Array.isArray(record.issues) ? record.issues.flatMap(readSprintIssue) : [];
+  }
+
+  async getSprintIssuesById(
+    sprintId: string,
+    options: { onlyCurrentUser?: boolean; excludeDeployed?: boolean } = {},
+  ): Promise<SprintIssue[]> {
+    const issues: SprintIssue[] = [];
+    let startAt = 0;
+    for (let page = 0; page < 5; page += 1) {
+      const params = new URLSearchParams({
+        fields: "summary,status,issuetype,assignee,updated,duedate,timetracking",
+        maxResults: "100",
+        startAt: String(startAt),
+      });
+      if (options.onlyCurrentUser !== false) {
+        params.set("jql", "assignee = currentUser()");
+      }
+      const payload = await this.request<unknown>({
+        method: "GET",
+        path: `/rest/agile/1.0/sprint/${encodeURIComponent(sprintId)}/issue?${params.toString()}`,
+        operation: "reading sprint issues",
+        allowEmpty: false,
+      });
+      const record = asRecord(payload);
+      const batch = Array.isArray(record.issues) ? record.issues.flatMap(readSprintIssue) : [];
+      issues.push(...batch);
+      const total = typeof record.total === "number" ? record.total : issues.length;
+      if (batch.length === 0 || issues.length >= total) break;
+      startAt += batch.length;
+    }
+    const filtered = options.excludeDeployed ? issues.filter((issue) => isTodoSprintStatus(issue.status)) : issues;
+    return filtered.sort((left, right) => left.status.localeCompare(right.status) || left.key.localeCompare(right.key));
   }
 
   async getTransitions(issueKey: string): Promise<AvailableTransition[]> {
@@ -249,7 +438,7 @@ export class JiraClient implements JiraGateway {
     let startAt = 0;
     for (let page = 0; page < 5; page += 1) {
       const params = new URLSearchParams({
-        fields: "summary,status,issuetype,assignee",
+        fields: "summary,status,issuetype,assignee,updated,duedate,timetracking",
         maxResults: "100",
         startAt: String(startAt),
         jql: "assignee = currentUser()",
@@ -267,15 +456,17 @@ export class JiraClient implements JiraGateway {
       if (batch.length === 0 || issues.length >= total) break;
       startAt += batch.length;
     }
-    return issues
-      .filter((issue) => isTodoSprintStatus(issue.status))
-      .sort((left, right) => left.status.localeCompare(right.status) || left.key.localeCompare(right.key));
+    return issues.sort((left, right) => left.status.localeCompare(right.status) || left.key.localeCompare(right.key));
   }
 
   private headers(hasBody: boolean): Headers {
     const headers = new Headers();
-    const credentials = Buffer.from(`${this.config.email}:${this.config.apiToken}`).toString("base64");
-    headers.set("Authorization", `Basic ${credentials}`);
+    if (this.config.authMode === "bearer") {
+      headers.set("Authorization", `Bearer ${this.config.apiToken}`);
+    } else {
+      const credentials = Buffer.from(`${this.config.email}:${this.config.apiToken}`).toString("base64");
+      headers.set("Authorization", `Basic ${credentials}`);
+    }
     headers.set("Accept", "application/json");
     if (hasBody) headers.set("Content-Type", "application/json");
     return headers;
@@ -291,29 +482,62 @@ function parseIssue(payload: unknown, issueKey: string): IssueSnapshot {
     throw new AppError(502, "Jira returned an unexpected issue payload.");
   }
   const tracking = readTimeTracking(fields.timetracking);
+  const assignee = fields.assignee;
+  const assigneeName =
+    assignee && typeof assignee === "object" && !Array.isArray(assignee) && typeof (assignee as { displayName?: unknown }).displayName === "string"
+      ? (assignee as { displayName: string }).displayName
+      : null;
   return {
     key: record.key || issueKey,
     summary: fields.summary,
     issueType: typeof issueType.name === "string" ? issueType.name : "Unknown",
     status: status.name,
+    assignee: assigneeName,
+    updated: typeof fields.updated === "string" ? fields.updated : null,
+    dueDate: typeof fields.duedate === "string" ? fields.duedate : null,
     originalEstimate: tracking.originalEstimate,
     timeSpent: tracking.timeSpent,
     remainingEstimate: tracking.remainingEstimate,
   };
 }
 
+function parseIssueComment(payload: unknown): IssueCommentRecord {
+  const record = asRecord(payload);
+  if (typeof record.id !== "string" && typeof record.id !== "number") {
+    throw new AppError(502, "Jira returned a comment without an id.");
+  }
+  const author = record.author;
+  const authorName =
+    author && typeof author === "object" && !Array.isArray(author) && typeof (author as { displayName?: unknown }).displayName === "string"
+      ? (author as { displayName: string }).displayName
+      : null;
+  return {
+    id: String(record.id),
+    bodyText: commentToText(record.body),
+    authorName,
+    created: typeof record.created === "string" ? record.created : new Date().toISOString(),
+  };
+}
+
 function readTimeTracking(value: unknown): {
   originalEstimate: string | null;
   timeSpent: string | null;
+  timeSpentSeconds: number;
   remainingEstimate: string | null;
 } {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return { originalEstimate: null, timeSpent: null, remainingEstimate: null };
+    return { originalEstimate: null, timeSpent: null, timeSpentSeconds: 0, remainingEstimate: null };
   }
   const record = value as Record<string, unknown>;
+  const rawSeconds = record.timeSpentSeconds;
+  const timeSpentSeconds =
+    typeof rawSeconds === "number" && Number.isFinite(rawSeconds) && rawSeconds > 0
+      ? Math.round(rawSeconds)
+      : 0;
   return {
     originalEstimate: readTrackedTime(record, "originalEstimate", "originalEstimateSeconds"),
     timeSpent: readTrackedTime(record, "timeSpent", "timeSpentSeconds"),
+    timeSpentSeconds,
     remainingEstimate: readTrackedTime(record, "remainingEstimate", "remainingEstimateSeconds"),
   };
 }
@@ -416,6 +640,18 @@ function readSprintIssue(entry: unknown): SprintIssue[] {
     status && typeof status === "object" && !Array.isArray(status) && typeof (status as { name?: unknown }).name === "string"
       ? (status as { name: string }).name
       : "Unknown";
+  const rawCategoryKey =
+    status &&
+    typeof status === "object" &&
+    !Array.isArray(status) &&
+    (status as { statusCategory?: unknown }).statusCategory &&
+    typeof (status as { statusCategory?: { key?: unknown } }).statusCategory?.key === "string"
+      ? String((status as { statusCategory: { key: string } }).statusCategory.key).toLowerCase()
+      : "unknown";
+  const statusCategory: SprintIssue["statusCategory"] =
+    rawCategoryKey === "new" || rawCategoryKey === "indeterminate" || rawCategoryKey === "done"
+      ? rawCategoryKey
+      : "unknown";
   const typeName =
     issueType && typeof issueType === "object" && !Array.isArray(issueType) && typeof (issueType as { name?: unknown }).name === "string"
       ? (issueType as { name: string }).name
@@ -424,7 +660,37 @@ function readSprintIssue(entry: unknown): SprintIssue[] {
     assignee && typeof assignee === "object" && !Array.isArray(assignee) && typeof (assignee as { displayName?: unknown }).displayName === "string"
       ? (assignee as { displayName: string }).displayName
       : null;
-  return [{ key: issue.key, summary: fieldRecord.summary, issueType: typeName, status: statusName, assignee: assigneeName }];
+  const tracking = readTimeTracking(fieldRecord.timetracking);
+  const activeSprint = readActiveSprintField(fieldRecord.customfield_10020);
+  return [
+    {
+      key: issue.key,
+      summary: fieldRecord.summary,
+      issueType: typeName,
+      status: statusName,
+      statusCategory,
+      assignee: assigneeName,
+      ...(typeof fieldRecord.updated === "string" ? { updated: fieldRecord.updated } : {}),
+      ...(typeof fieldRecord.duedate === "string" ? { dueDate: fieldRecord.duedate } : {}),
+      ...(tracking.originalEstimate ? { originalEstimate: tracking.originalEstimate } : {}),
+      ...(tracking.timeSpent ? { timeSpent: tracking.timeSpent } : {}),
+      timeSpentSeconds: tracking.timeSpentSeconds,
+      ...(tracking.remainingEstimate ? { remainingEstimate: tracking.remainingEstimate } : {}),
+      ...(activeSprint ? { activeSprintId: activeSprint.id, activeSprintName: activeSprint.name } : {}),
+    },
+  ];
+}
+
+function readActiveSprintField(value: unknown): { id: string; name: string } | null {
+  if (!Array.isArray(value)) return null;
+  const active = value
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object" && !Array.isArray(entry)))
+    .filter((entry) => String(entry.state ?? "").toLowerCase() === "active");
+  const chosen = active[active.length - 1];
+  if (!chosen || (typeof chosen.id !== "number" && typeof chosen.id !== "string") || typeof chosen.name !== "string") {
+    return null;
+  }
+  return { id: String(chosen.id), name: chosen.name };
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

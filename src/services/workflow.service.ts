@@ -10,6 +10,7 @@ import {
 import type {
   ExecuteResponse,
   ExecuteTicketInput,
+  IssueCommentResult,
   WorkflowExecutionResult,
   WorkflowStepResult,
   WorklogResult,
@@ -28,6 +29,7 @@ import {
 export type WorkflowRuntime = {
   timeZone: string;
   worklogStartTime: string;
+  presets?: WorkflowDefinition[];
 };
 
 type PreparedWorklog = {
@@ -49,16 +51,18 @@ export async function executeNormalTicket(
       ? prepareWorklog({ ...input, hours: input.hours, workDate: input.workDate }, runtime)
       : null;
   const issue = await gateway.getIssue(input.ticketKey);
-  const workflow = selectWorkflow(issue.issueType, issue.status);
+  const workflow = resolveWorkflowForIssue(issue.issueType, issue.status, runtime.presets, input.presetKey);
 
   if (!input.executeWorkflow) {
     const worklog = await resolveWorklog(input, gateway, runtime, prepared);
+    const issueComment = await resolveIssueComment(input, gateway);
     const body = buildResponse({
       input,
       issue,
       workflow,
       currentStatus: issue.status,
       worklog,
+      issueComment,
       workflowExecution: {
         success: true,
         completedSteps: [],
@@ -84,6 +88,7 @@ export async function executeNormalTicket(
         prepared,
         "Worklog was not created because the issue is not eligible for this workflow step.",
       ),
+      issueComment: heldIssueComment(input),
       workflowExecution: {
         success: false,
         completedSteps: [],
@@ -96,7 +101,7 @@ export async function executeNormalTicket(
   }
 
   if (input.dryRun) {
-    return dryRun(input, gateway, runtime, issue, plan.remaining, prepared);
+    return dryRun(input, gateway, runtime, issue, workflow, plan.remaining, prepared);
   }
 
   const execution = await runTransitions(input, gateway, issue, plan.remaining);
@@ -113,6 +118,7 @@ export async function executeNormalTicket(
           ? "Worklog was not created because the workflow result is uncertain. Verify the issue before retrying."
           : "Worklog was not created because the workflow did not finish.",
       ),
+      issueComment: heldIssueComment(input),
       workflowExecution: execution.workflowExecution,
     });
     return { status: httpStatus(body), body };
@@ -127,27 +133,47 @@ export async function executeNormalTicket(
       prepared && logged ? worklogFromError(logged, prepared, error) : notRequestedWorklog();
   }
 
+  const issueComment = await resolveIssueComment(input, gateway);
+
   const body = buildResponse({
     input,
     issue,
     workflow,
     currentStatus: execution.currentStatus,
     worklog,
+    issueComment,
     workflowExecution: execution.workflowExecution,
   });
   return { status: httpStatus(body), body };
 }
 
-export async function inspectIssue(ticketKey: string, gateway: JiraGateway) {
+export async function inspectIssue(
+  ticketKey: string,
+  gateway: JiraGateway,
+  presets?: WorkflowDefinition[],
+) {
   const issue = await gateway.getIssue(ticketKey);
   const transitions = await gateway.getTransitions(ticketKey);
-  const workflow = selectWorkflow(issue.issueType, issue.status);
+  const workflow = resolveWorkflowForIssue(issue.issueType, issue.status, presets);
   const index = workflow ? workflow.statuses.indexOf(canonicalStatus(issue.status)) : -1;
+  let comments: Array<{ id: string; bodyText: string; authorName: string | null; created: string }> | undefined;
+  if (gateway.getIssueComments) {
+    try {
+      comments = await gateway.getIssueComments(ticketKey);
+    } catch {
+      comments = undefined;
+    }
+  }
+  const presetNext = workflow ? statusesAfter(workflow, issue.status) : [];
+  const liveNext = transitions
+    .map((t) => t.toStatus)
+    .filter((s, idx, arr) => arr.indexOf(s) === idx && canonicalStatus(s) !== canonicalStatus(issue.status));
   return {
     ticketKey: issue.key,
     summary: issue.summary,
     issueType: issue.issueType,
     currentStatus: issue.status,
+    assignee: issue.assignee ?? null,
     originalEstimate: issue.originalEstimate,
     timeSpent: issue.timeSpent,
     remainingEstimate: issue.remainingEstimate,
@@ -156,12 +182,13 @@ export async function inspectIssue(ticketKey: string, gateway: JiraGateway) {
     statusInWorkflow: index >= 0,
     workflowIndex: index >= 0 ? index : null,
     workflowStatuses: workflow?.statuses ?? [],
-    nextStatuses: workflow ? statusesAfter(workflow, issue.status) : [],
+    nextStatuses: presetNext.length > 0 ? presetNext : liveNext,
     transitions: transitions.map((transition) => ({
       id: transition.id,
       name: transition.name,
       toStatus: transition.toStatus,
     })),
+    ...(comments ? { comments } : {}),
     note: "Read only. No transition or worklog was created.",
   };
 }
@@ -171,6 +198,7 @@ async function dryRun(
   gateway: JiraGateway,
   runtime: WorkflowRuntime,
   issue: IssueSnapshot,
+  workflow: WorkflowDefinition | null,
   remaining: string[],
   prepared: PreparedWorklog | null,
 ): Promise<{ status: number; body: ExecuteResponse }> {
@@ -224,9 +252,12 @@ async function dryRun(
   const body = buildResponse({
     input,
     issue,
-    workflow: selectWorkflow(issue.issueType, issue.status),
+    workflow,
     currentStatus: issue.status,
     worklog,
+    issueComment: input.issueComment
+      ? { success: true, wouldCreate: true, message: "Preview only. This issue comment was not created." }
+      : undefined,
     workflowExecution,
   });
   return { status: httpStatus(body), body };
@@ -356,6 +387,24 @@ function stopped(
   };
 }
 
+function resolveWorkflowForIssue(
+  issueType: string,
+  currentStatus: string,
+  presets?: WorkflowDefinition[],
+  presetKey?: string,
+): WorkflowDefinition | null {
+  if (presets && presets.length > 0) {
+    if (presetKey) {
+      const explicit = presets.find((p) => p.key === presetKey);
+      if (explicit) return explicit;
+    }
+    const current = canonicalStatus(currentStatus);
+    const matched = presets.find((p) => p.statuses.some((s) => canonicalStatus(s) === current));
+    if (matched) return matched;
+  }
+  return selectWorkflow(issueType, currentStatus);
+}
+
 function locateRemainingSteps(
   workflow: WorkflowDefinition | null,
   issueType: string,
@@ -363,21 +412,30 @@ function locateRemainingSteps(
   targetStatus: string | undefined,
 ): { ok: true; remaining: string[] } | { ok: false; error: string } {
   const current = canonicalStatus(currentStatus);
+  const target = targetStatus ? canonicalStatus(targetStatus) : undefined;
+
   if (!workflow) {
+    if (target) {
+      if (target === current) return { ok: true, remaining: [] };
+      return { ok: true, remaining: [target] };
+    }
     return {
       ok: false,
-      error: `Current status "${currentStatus}" on this ${issueType} is not part of a configured workflow. Configured starts are BUG LOGGED, Re - Open, and Marked for Development. The ticket was not moved.`,
+      error: `Current status "${currentStatus}" on this ${issueType} is not part of a configured workflow. Select a target status or configure a workspace preset. The ticket was not moved.`,
     };
   }
 
   const currentIndex = workflow.statuses.indexOf(current);
   if (currentIndex === -1) {
+    if (target) {
+      if (target === current) return { ok: true, remaining: [] };
+      return { ok: true, remaining: [target] };
+    }
     return {
       ok: false,
       error: `Current status "${currentStatus}" on this ${issueType} is not on the ${workflow.label} workflow. The ticket was not moved.`,
     };
   }
-  const target = targetStatus ? canonicalStatus(targetStatus) : undefined;
   const targetIndex = target ? workflow.statuses.indexOf(target) : workflow.statuses.length - 1;
   if (target && targetIndex === -1) {
     return {
@@ -568,19 +626,77 @@ function worklogFromError(
   };
 }
 
+async function resolveIssueComment(
+  input: ExecuteTicketInput,
+  gateway: JiraGateway,
+): Promise<IssueCommentResult | undefined> {
+  if (!input.issueComment) return undefined;
+  if (input.dryRun) {
+    return {
+      success: true,
+      wouldCreate: true,
+      message: "Preview only. This issue comment was not created.",
+    };
+  }
+  if (!gateway.addIssueComment) {
+    return {
+      success: false,
+      error: "Issue comment creation is not available on this Jira gateway.",
+    };
+  }
+  try {
+    const created = await gateway.addIssueComment(input.ticketKey, input.issueComment);
+    let verified = Boolean(created.id);
+    if (gateway.getIssueComments) {
+      try {
+        const recent = await gateway.getIssueComments(input.ticketKey);
+        verified = recent.some((c) => c.id === created.id);
+      } catch {
+        // Creation succeeded; verification read is best-effort
+      }
+    }
+    return {
+      success: true,
+      jiraCommentId: created.id,
+      verified,
+      message: verified
+        ? "Issue comment created and verified in Jira."
+        : "Issue comment created in Jira.",
+    };
+  } catch (error) {
+    const appError = error instanceof AppError ? error : undefined;
+    return {
+      success: false,
+      error: appError?.message ?? "The issue comment could not be created.",
+    };
+  }
+}
+
+function heldIssueComment(input: ExecuteTicketInput): IssueCommentResult | undefined {
+  if (!input.issueComment) return undefined;
+  return {
+    success: false,
+    skipped: true,
+    wouldCreate: false,
+    error: "Issue comment was not created because the workflow did not finish.",
+  };
+}
+
 function buildResponse(args: {
   input: ExecuteTicketInput;
   issue: IssueSnapshot;
   workflow: WorkflowDefinition | null;
   currentStatus: string;
   worklog: WorklogResult;
+  issueComment?: IssueCommentResult;
   workflowExecution: WorkflowExecutionResult;
 }): ExecuteResponse {
   const workflowSuccess = args.workflowExecution.success;
   const worklogSuccess = args.worklog.success;
+  const commentSuccess = args.issueComment ? args.issueComment.success : true;
   const workflowKey: WorkflowKey | null = args.workflow?.key ?? null;
   return {
-    success: workflowSuccess && worklogSuccess,
+    success: workflowSuccess && worklogSuccess && commentSuccess,
     dryRun: args.input.dryRun,
     ticketKey: args.input.ticketKey,
     workflow: workflowKey,
@@ -594,6 +710,7 @@ function buildResponse(args: {
       currentStatus: args.currentStatus,
     },
     worklog: args.worklog,
+    ...(args.issueComment ? { issueComment: args.issueComment } : {}),
     workflowExecution: args.workflowExecution,
   };
 }

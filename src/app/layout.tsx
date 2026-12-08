@@ -13,8 +13,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Pactap Jira automation - by Sushanta Bhowmick",
-  description: "Move a normal Jira ticket through its workflow and log work.",
+  title: "FlowDesk · Jira Workflow & Productivity",
+  description: "Multi-tenant Jira Cloud workflow automation, time tracking, and team productivity.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

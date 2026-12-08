@@ -250,11 +250,31 @@ describe("jira client", () => {
     expect(sprint.sprintName).toBe("Sprint 12");
     expect(sprint.issues).toEqual([
       {
+        key: "PP3-3",
+        summary: "Already in production",
+        status: "Build Deployed - PROD. DEV",
+        statusCategory: "unknown",
+        issueType: "Task",
+        assignee: "Ada",
+        timeSpentSeconds: 0,
+      },
+      {
+        key: "PP3-2",
+        summary: "Already on stage",
+        status: "Build Deployed - Stage ENV.",
+        statusCategory: "unknown",
+        issueType: "Task",
+        assignee: "Ada",
+        timeSpentSeconds: 0,
+      },
+      {
         key: "PP3-1",
         summary: "Ship the form",
         status: "In Progress",
+        statusCategory: "unknown",
         issueType: "Task",
         assignee: "Ada",
+        timeSpentSeconds: 0,
       },
     ]);
   });

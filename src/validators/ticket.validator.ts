@@ -9,43 +9,55 @@ const MAX_COMMENT_LENGTH = 5000;
 
 export function validateTicketKey(value: unknown): string {
   if (typeof value !== "string") {
-    throw new AppError(400, "ticketKey must be a string like PP3-3198.", {
+    throw new AppError(400, "ticketKey must be a string like PROJ-123.", {
       details: { field: "ticketKey" },
     });
   }
   const ticketKey = value.trim().toUpperCase();
   if (!TICKET_KEY_PATTERN.test(ticketKey)) {
-    throw new AppError(400, "ticketKey must be a string like PP3-3198.", {
+    throw new AppError(400, "ticketKey must be a string like PROJ-123.", {
       details: { field: "ticketKey" },
     });
   }
   return ticketKey;
 }
 
-export function validateExecuteRequest(body: unknown): ExecuteTicketInput {
+export function validateExecuteRequest(
+  body: unknown,
+  options: { allowDynamicTargetStatus?: boolean } = {},
+): ExecuteTicketInput {
   const record = asObject(body);
   const ticketKey = validateTicketKey(record.ticketKey);
   const hours = readHours(record.hours);
   const workDate = readWorkDate(record.workDate, hours !== undefined);
   if (hours !== undefined) hoursToSeconds(hours);
-  const worklogComment = readComment(record.worklogComment);
+  const worklogComment = readComment(record.worklogComment, "worklogComment");
+  const issueComment = readComment(record.issueComment, "issueComment");
   const executeWorkflow = readBoolean(record.executeWorkflow, "executeWorkflow", true);
   const dryRun = readBoolean(record.dryRun, "dryRun", false);
-  const targetStatus = readTargetStatus(record.targetStatus);
+  const targetStatus = readTargetStatus(record.targetStatus, options.allowDynamicTargetStatus);
+  const presetKey =
+    typeof record.presetKey === "string" && record.presetKey.trim()
+      ? record.presetKey.trim()
+      : undefined;
 
-  if (hours === undefined && !executeWorkflow) {
-    throw new AppError(400, "Provide hours to log work, or set executeWorkflow to true.", {
-      details: { field: "hours" },
-    });
+  if (hours === undefined && !executeWorkflow && !issueComment) {
+    throw new AppError(
+      400,
+      "Provide hours to log work, an issue comment, or set executeWorkflow to true.",
+      { details: { field: "hours" } },
+    );
   }
 
   return {
     ticketKey,
     ...(hours !== undefined ? { hours, workDate } : {}),
     ...(worklogComment !== undefined ? { worklogComment } : {}),
+    ...(issueComment !== undefined ? { issueComment } : {}),
     executeWorkflow,
     dryRun,
     ...(targetStatus ? { targetStatus } : {}),
+    ...(presetKey ? { presetKey } : {}),
   };
 }
 
@@ -83,17 +95,17 @@ function readWorkDate(value: unknown, required: boolean): string | undefined {
   return workDate;
 }
 
-function readComment(value: unknown): string | undefined {
+function readComment(value: unknown, field: string): string | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "string") {
-    throw new AppError(400, "worklogComment must be a string.", {
-      details: { field: "worklogComment" },
+    throw new AppError(400, `${field} must be a string.`, {
+      details: { field },
     });
   }
   const comment = value.trim();
   if (comment.length > MAX_COMMENT_LENGTH) {
-    throw new AppError(400, `worklogComment must be ${MAX_COMMENT_LENGTH} characters or less.`, {
-      details: { field: "worklogComment" },
+    throw new AppError(400, `${field} must be ${MAX_COMMENT_LENGTH} characters or less.`, {
+      details: { field },
     });
   }
   return comment.length > 0 ? comment : undefined;
@@ -107,9 +119,17 @@ function readBoolean(value: unknown, field: string, fallback: boolean): boolean 
   return value;
 }
 
-function readTargetStatus(value: unknown): string | undefined {
+function readTargetStatus(value: unknown, allowDynamic = false): string | undefined {
   if (value === undefined || value === null || value === "") return undefined;
-  if (typeof value !== "string" || !isKnownStatus(value)) {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new AppError(400, "targetStatus must be a non-empty status name.", {
+      details: { field: "targetStatus" },
+    });
+  }
+  if (allowDynamic) {
+    return canonicalStatus(value.trim());
+  }
+  if (!isKnownStatus(value)) {
     throw new AppError(400, "targetStatus must be one of the configured workflow statuses.", {
       details: { field: "targetStatus" },
     });

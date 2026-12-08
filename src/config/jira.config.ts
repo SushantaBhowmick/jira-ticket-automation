@@ -5,6 +5,7 @@ export type JiraConfig = {
   baseUrl: string;
   email: string;
   apiToken: string;
+  authMode?: "basic" | "bearer";
   timeZone: string;
   worklogStartTime: string;
   timeoutMs: number;
