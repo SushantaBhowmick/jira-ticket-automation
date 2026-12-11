@@ -88,6 +88,8 @@ type AdminSupportTicket = {
 
 let cachedAdminUnlocked: boolean | null = null;
 let cachedAdminData: AdminOverview | null = null;
+let cachedAdminFetchedAt = 0;
+let cachedAdminRange: string | null = null;
 
 export function AdminDashboard({ section = "overview" }: { section?: AdminSection }) {
   const [unlocked, setUnlocked] = useState<boolean | null>(() => cachedAdminUnlocked);
@@ -130,6 +132,8 @@ export function AdminDashboard({ section = "overview" }: { section?: AdminSectio
       }
       cachedAdminUnlocked = true;
       cachedAdminData = payload;
+      cachedAdminFetchedAt = Date.now();
+      cachedAdminRange = selectedRange;
       setUnlocked(true);
       setData(payload);
     } catch {
@@ -158,6 +162,11 @@ export function AdminDashboard({ section = "overview" }: { section?: AdminSectio
   }, []);
 
   useEffect(() => {
+    const isFresh =
+      cachedAdminData !== null &&
+      cachedAdminRange === range &&
+      Date.now() - cachedAdminFetchedAt < 30_000;
+    if (isFresh) return;
     void loadOverview(range);
   }, [range, loadOverview]);
 

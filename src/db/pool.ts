@@ -31,11 +31,13 @@ export function getPool(): Pool {
     }
   }
 
+  const maxConnections = Number(process.env.PG_POOL_MAX ?? "3");
   const pool = new Pool({
     connectionString: normalizedUrl,
-    max: 10,
-    idleTimeoutMillis: 30_000,
+    max: Number.isFinite(maxConnections) && maxConnections >= 1 ? maxConnections : 3,
+    idleTimeoutMillis: 10_000,
     connectionTimeoutMillis: 10_000,
+    allowExitOnIdle: true,
     ...(requiresSsl ? { ssl: { rejectUnauthorized: false } } : {}),
   });
 

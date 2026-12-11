@@ -24,136 +24,132 @@ export async function GET(request: Request) {
     const intervalSql =
       range === "24h" ? "24 hours" : range === "30d" ? "30 days" : "7 days";
 
-    const [
-      countsRes,
-      trafficByDayRes,
-      locationsRes,
-      routesRes,
-      tenantsRes,
-      recentTrafficRes,
-      statusRes,
-      devicesRes,
-      storageRes,
-    ] = await Promise.all([
-      dbQuery<{
-        tenants: string;
-        users: string;
-        connected_sites: string;
-        requests_in_range: string;
-        unique_visitors: string;
-        avg_latency_ms: string;
-        open_support: string;
-      }>(
-        `SELECT
-           (SELECT COUNT(*)::text FROM tenants) AS tenants,
-           (SELECT COUNT(*)::text FROM users) AS users,
-           (SELECT COUNT(*)::text FROM jira_connections WHERE revoked_at IS NULL) AS connected_sites,
-           (SELECT COUNT(*)::text FROM traffic_events WHERE created_at >= NOW() - $1::interval) AS requests_in_range,
-           (SELECT COUNT(DISTINCT COALESCE(user_id, ip_hash))::text FROM traffic_events WHERE created_at >= NOW() - $1::interval) AS unique_visitors,
-           (SELECT COALESCE(ROUND(AVG(duration_ms))::text, '0') FROM traffic_events WHERE created_at >= NOW() - $1::interval) AS avg_latency_ms,
-           (SELECT COUNT(*)::text FROM support_tickets WHERE status <> 'resolved') AS open_support`,
-        [intervalSql],
-      ),
-      dbQuery<{ bucket: string; hits: string; errors: string }>(
-        `SELECT
-           TO_CHAR(DATE_TRUNC($2, created_at), CASE WHEN $2 = 'hour' THEN 'MM-DD HH24:00' ELSE 'YYYY-MM-DD' END) AS bucket,
-           COUNT(*)::text AS hits,
-           COUNT(*) FILTER (WHERE status_code >= 400)::text AS errors
-         FROM traffic_events
-         WHERE created_at >= NOW() - $1::interval
-         GROUP BY 1
-         ORDER BY 1 ASC`,
-        [intervalSql, range === "24h" ? "hour" : "day"],
-      ),
-      dbQuery<{ country: string; city: string; timezone: string; hits: string }>(
-        `SELECT
-           COALESCE(country, 'Local / Unknown') AS country,
-           COALESCE(city, 'Unknown') AS city,
-           COALESCE(timezone, 'Unknown') AS timezone,
-           COUNT(*)::text AS hits
-         FROM traffic_events
-         WHERE created_at >= NOW() - $1::interval
-         GROUP BY 1, 2, 3
-         ORDER BY COUNT(*) DESC
-         LIMIT 25`,
-        [intervalSql],
-      ),
-      dbQuery<{ path: string; method: string; hits: string; avg_ms: string; max_ms: string }>(
-        `SELECT path, method, COUNT(*)::text AS hits, ROUND(AVG(duration_ms))::text AS avg_ms, MAX(duration_ms)::text AS max_ms
-         FROM traffic_events
-         WHERE created_at >= NOW() - $1::interval
-         GROUP BY 1, 2
-         ORDER BY COUNT(*) DESC
-         LIMIT 15`,
-        [intervalSql],
-      ),
-      dbQuery<{
-        id: string;
-        name: string;
-        slug: string;
-        timezone: string;
-        member_count: string;
-        site_count: string;
-        created_at: string;
-      }>(
-        `SELECT
-           t.id, t.name, t.slug, t.timezone, t.created_at,
-           (SELECT COUNT(*)::text FROM tenant_memberships m WHERE m.tenant_id = t.id) AS member_count,
-           (SELECT COUNT(*)::text FROM jira_connections c WHERE c.tenant_id = t.id AND c.revoked_at IS NULL) AS site_count
-         FROM tenants t
-         ORDER BY t.created_at DESC
-         LIMIT 30`,
-      ),
-      dbQuery<{
-        id: string;
-        path: string;
-        method: string;
-        status_code: number;
-        duration_ms: number;
-        country: string | null;
-        city: string | null;
-        timezone: string | null;
-        created_at: string;
-      }>(
-        `SELECT id, path, method, status_code, duration_ms, country, city, timezone, created_at
-         FROM traffic_events
-         ORDER BY created_at DESC
-         LIMIT 40`,
-      ),
-      dbQuery<{ bucket: string; count: string }>(
-        `SELECT
-           CASE
-             WHEN status_code >= 500 THEN '5xx Server Error'
-             WHEN status_code >= 400 THEN '4xx Client Error'
-             WHEN status_code >= 300 THEN '3xx Redirect'
-             ELSE '2xx Success'
-           END AS bucket,
-           COUNT(*)::text AS count
-         FROM traffic_events
-         WHERE created_at >= NOW() - $1::interval
-         GROUP BY 1
-         ORDER BY 1 ASC`,
-        [intervalSql],
-      ),
-      dbQuery<{ device: string; count: string }>(
-        `SELECT
-           CASE
-             WHEN user_agent ILIKE '%mobile%' OR user_agent ILIKE '%android%' OR user_agent ILIKE '%iphone%' THEN 'Mobile'
-             WHEN user_agent ILIKE '%bot%' OR user_agent ILIKE '%crawler%' OR user_agent ILIKE '%spider%' THEN 'Bot / Crawler'
-             WHEN user_agent IS NULL OR user_agent = '' THEN 'API / Unknown'
-             ELSE 'Desktop Browser'
-           END AS device,
-           COUNT(*)::text AS count
-         FROM traffic_events
-         WHERE created_at >= NOW() - $1::interval
-         GROUP BY 1
-         ORDER BY COUNT(*) DESC`,
-        [intervalSql],
-      ),
-      dbQuery<{ total_rows: string; oldest_record: string | null }>(
-        `SELECT COUNT(*)::text AS total_rows, MIN(created_at)::text AS oldest_record FROM traffic_events`,
-      ),
-    ]);
+    const countsRes = await dbQuery<{
+      tenants: string;
+      users: string;
+      connected_sites: string;
+      requests_in_range: string;
+      unique_visitors: string;
+      avg_latency_ms: string;
+      open_support: string;
+    }>(
+      `SELECT
+         (SELECT COUNT(*)::text FROM tenants) AS tenants,
+         (SELECT COUNT(*)::text FROM users) AS users,
+         (SELECT COUNT(*)::text FROM jira_connections WHERE revoked_at IS NULL) AS connected_sites,
+         (SELECT COUNT(*)::text FROM traffic_events WHERE created_at >= NOW() - $1::interval) AS requests_in_range,
+         (SELECT COUNT(DISTINCT COALESCE(user_id, ip_hash))::text FROM traffic_events WHERE created_at >= NOW() - $1::interval) AS unique_visitors,
+         (SELECT COALESCE(ROUND(AVG(duration_ms))::text, '0') FROM traffic_events WHERE created_at >= NOW() - $1::interval) AS avg_latency_ms,
+         (SELECT COUNT(*)::text FROM support_tickets WHERE status <> 'resolved') AS open_support`,
+      [intervalSql],
+    );
+
+    const trafficByDayRes = await dbQuery<{ bucket: string; hits: string; errors: string }>(
+      `SELECT
+         TO_CHAR(DATE_TRUNC($2, created_at), CASE WHEN $2 = 'hour' THEN 'MM-DD HH24:00' ELSE 'YYYY-MM-DD' END) AS bucket,
+         COUNT(*)::text AS hits,
+         COUNT(*) FILTER (WHERE status_code >= 400)::text AS errors
+       FROM traffic_events
+       WHERE created_at >= NOW() - $1::interval
+       GROUP BY 1
+       ORDER BY 1 ASC`,
+      [intervalSql, range === "24h" ? "hour" : "day"],
+    );
+
+    const locationsRes = await dbQuery<{ country: string; city: string; timezone: string; hits: string }>(
+      `SELECT
+         COALESCE(country, 'Local / Unknown') AS country,
+         COALESCE(city, 'Unknown') AS city,
+         COALESCE(timezone, 'Unknown') AS timezone,
+         COUNT(*)::text AS hits
+       FROM traffic_events
+       WHERE created_at >= NOW() - $1::interval
+       GROUP BY 1, 2, 3
+       ORDER BY COUNT(*) DESC
+       LIMIT 25`,
+      [intervalSql],
+    );
+
+    const routesRes = await dbQuery<{ path: string; method: string; hits: string; avg_ms: string; max_ms: string }>(
+      `SELECT path, method, COUNT(*)::text AS hits, ROUND(AVG(duration_ms))::text AS avg_ms, MAX(duration_ms)::text AS max_ms
+       FROM traffic_events
+       WHERE created_at >= NOW() - $1::interval
+       GROUP BY 1, 2
+       ORDER BY COUNT(*) DESC
+       LIMIT 15`,
+      [intervalSql],
+    );
+
+    const tenantsRes = await dbQuery<{
+      id: string;
+      name: string;
+      slug: string;
+      timezone: string;
+      member_count: string;
+      site_count: string;
+      created_at: string;
+    }>(
+      `SELECT
+         t.id, t.name, t.slug, t.timezone, t.created_at,
+         (SELECT COUNT(*)::text FROM tenant_memberships m WHERE m.tenant_id = t.id) AS member_count,
+         (SELECT COUNT(*)::text FROM jira_connections c WHERE c.tenant_id = t.id AND c.revoked_at IS NULL) AS site_count
+       FROM tenants t
+       ORDER BY t.created_at DESC
+       LIMIT 30`,
+    );
+
+    const recentTrafficRes = await dbQuery<{
+      id: string;
+      path: string;
+      method: string;
+      status_code: number;
+      duration_ms: number;
+      country: string | null;
+      city: string | null;
+      timezone: string | null;
+      created_at: string;
+    }>(
+      `SELECT id, path, method, status_code, duration_ms, country, city, timezone, created_at
+       FROM traffic_events
+       ORDER BY created_at DESC
+       LIMIT 40`,
+    );
+
+    const statusRes = await dbQuery<{ bucket: string; count: string }>(
+      `SELECT
+         CASE
+           WHEN status_code >= 500 THEN '5xx Server Error'
+           WHEN status_code >= 400 THEN '4xx Client Error'
+           WHEN status_code >= 300 THEN '3xx Redirect'
+           ELSE '2xx Success'
+         END AS bucket,
+         COUNT(*)::text AS count
+       FROM traffic_events
+       WHERE created_at >= NOW() - $1::interval
+       GROUP BY 1
+       ORDER BY 1 ASC`,
+      [intervalSql],
+    );
+
+    const devicesRes = await dbQuery<{ device: string; count: string }>(
+      `SELECT
+         CASE
+           WHEN user_agent ILIKE '%mobile%' OR user_agent ILIKE '%android%' OR user_agent ILIKE '%iphone%' THEN 'Mobile'
+           WHEN user_agent ILIKE '%bot%' OR user_agent ILIKE '%crawler%' OR user_agent ILIKE '%spider%' THEN 'Bot / Crawler'
+           WHEN user_agent IS NULL OR user_agent = '' THEN 'API / Unknown'
+           ELSE 'Desktop Browser'
+         END AS device,
+         COUNT(*)::text AS count
+       FROM traffic_events
+       WHERE created_at >= NOW() - $1::interval
+       GROUP BY 1
+       ORDER BY COUNT(*) DESC`,
+      [intervalSql],
+    );
+
+    const storageRes = await dbQuery<{ total_rows: string; oldest_record: string | null }>(
+      `SELECT COUNT(*)::text AS total_rows, MIN(created_at)::text AS oldest_record FROM traffic_events`,
+    );
 
     const c = countsRes.rows[0];
     const st = storageRes.rows[0];
